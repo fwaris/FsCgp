@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/docs/">
+    <File Path="Readme.md" />
+  </Folder>
+  <Project Path="FsCgp/FsCgp.fsproj" />
+  <Project Path="FsCgp.Tests/FsCgp.Tests.fsproj" />
+  <Project Path="FsCgpSamples/FsCgpSamples.fsproj" />
+  <Project Path="FsCgpTools/FsCgpTools.fsproj" />
+  <Project Path="FsSgp/FsSgp.fsproj" />
+</Solution>

@@ -1,199 +1,403 @@
-﻿namespace FsCgp
-open CgpBase
+namespace FsCgp
+
 open System
-open FSharp.Collections.ParallelSeq
+open System.Threading
+open System.Threading.Tasks
+open FsCgp.CgpBase
 
-type Indv<'a> = {Genome:Genome<'a>; mutable Loss : float} //fitter individual has lower loss
-type TestCases<'a> = ('a[]*'a[])[]
-type Evaluator<'a> = TestCases<'a>->Genome<'a>->float
-type Verbosity = Silent | Verbose
+type TestCase<'a> = { Inputs: 'a[]; Expected: 'a[] }
 
-type EvaluatorSpec<'a> = 
-    | Default 
-    | Dropout of dropPct:float * resampleAfter:int
+/// The first argument is the expected value; the second is the prediction.
+type Loss<'a> = 'a[] -> 'a[] -> float
+type Evaluator<'a> = TestCase<'a>[] -> Genome<'a> -> float
 
-///generation -> loss history -> bool (true to terminate run)
-type Terminator = int->float list->bool 
+type DatasetPolicy =
+    | FullDataset
+    | Dropout of fraction: float * resampleEvery: int
+
+type ReplacementStrategy =
+    | MuPlusLambda
+    | MuCommaLambda
+
+type FitnessSelection =
+    | LossOnly
+    | ParetoLossAndComplexity
+
+type RunStatus =
+    | Completed
+    | Cancelled
+    | Terminated
+
+type Individual<'a> =
+    { Genome: Genome<'a>
+      Loss: float
+      Complexity: int }
+
+type GenerationStats =
+    { Generation: int
+      Evaluations: int
+      DatasetSize: int
+      BestLoss: float
+      BestComplexity: int
+      MedianLoss: float }
+
+type RunConfig<'a> =
+    { Mu: int
+      Lambda: int
+      RandomImmigrants: int
+      Replacement: ReplacementStrategy
+      Mutation: MutationPolicy
+      Crossover: CrossoverPolicy
+      Dataset: DatasetPolicy
+      Selection: FitnessSelection
+      Seed: int
+      MaxDegreeOfParallelism: int
+      MaxGenerations: int
+      InitialGenome: Genome<'a> option
+      ResumeFrom: RunCheckpoint<'a> option
+      TerminateWhen: (GenerationStats -> bool) option }
+
+and RunCheckpoint<'a> =
+    { SchemaVersion: int
+      SpecFingerprint: string
+      Generation: int
+      RandomState: uint64
+      Population: Individual<'a>[] }
+
+type RunResult<'a> =
+    { Status: RunStatus
+      Generations: int
+      Evaluations: int
+      RandomState: uint64
+      Best: Individual<'a>
+      Population: Individual<'a>[] }
 
 module CgpRun =
-  open System.Threading
-  open System.IO
-  //open Microsoft.CSharp
+    let defaultRunConfig<'a> (seed: int) : RunConfig<'a> =
+        { Mu = 1
+          Lambda = 4
+          RandomImmigrants = 0
+          Replacement = MuPlusLambda
+          Mutation = SingleActive
+          Crossover = MutationOnly
+          Dataset = FullDataset
+          Selection = LossOnly
+          Seed = seed
+          MaxDegreeOfParallelism = max 1 Environment.ProcessorCount
+          MaxGenerations = 10_000
+          InitialGenome = None
+          ResumeFrom = None
+          TerminateWhen = None }
 
-  ///function to convert float to string to be used as part of caching key
-  let floatCache (f:float) = String.Format("{0:0.##################}",f)
-
-  ///function to convert int to string to be used as part of caching key
-  let intCache (f:int) = string f
-
-  let writeIndv ident indv (sw:StreamWriter) = 
-    let ids = new String([|for _ in 1 .. ident -> ' '|])
-    sw.Write ids 
-    sw.WriteLine "{Genome = "
-    writeGenome (ident+10) indv.Genome sw
-    sw.Write ids
-    sw.WriteLine (sprintf " Loss = %f" indv.Loss)
-    sw.Write ids
-    sw.WriteLine "}"
-    
-  let dumpIndv indv =
-    printfn "{Genome = "
-    dumpGenomeI indv.Genome 10
-    printfn  " Loss = %f" indv.Loss
-    printfn "}"
-
-  let genPop (cspec:CompiledSpec<'a>) sz = [for i in 0..sz-1 -> {Genome=randomGenome cspec; Loss=System.Double.MaxValue}]
-
-  let copyIndv i = {i with Genome=copyGenome i.Genome; Loss=i.Loss}
-
-  module private Evaluation =
-      
-      ///Wrapper type for parallel evaluation
-      type PEvalulator<'a>(cspec:CompiledSpec<'a>, genome) =
-        let ev =  evaluator cspec genome
-        member x.Evaluator = ev
-  
-      //evaluate test cases in parallel
-      let defaultEvaluatorPar<'a> cspec (loss_func:'a[]->'a[]->float) =
-        fun test_cases genome ->
-            let ev = new ThreadLocal<PEvalulator<'a>>(fun _ -> PEvalulator(cspec,genome))
-            let fit =
-              test_cases 
-              |> Array.Parallel.map (fun (x,y)->
-                let y' = ev.Value.Evaluator x
-                let caseLoss = loss_func y y'
-                caseLoss)
-              |> Array.sum
-            if System.Double.IsNaN fit then System.Double.MaxValue else fit
-
-  ///create threadsafe version of evaluator for parallelization
-  let createEvaluator<'a> cspec loss : (('a[]*'a[])[] -> Genome<'a>->float) = 
-    Evaluation.defaultEvaluatorPar<'a> cspec loss 
-
-  let runParent cspec lambda (evaluator:Evaluator<_>) (test_cases:TestCases<_>) parent =
-    let children = 
-        [1 .. lambda]
-        |> PSeq.map(fun _ -> 
-            let child = copyIndv parent
-            mutate cspec child.Genome
-            child.Loss <- evaluator test_cases child.Genome
-            child)
-        |> PSeq.toList
-    let bestChild = children |> List.minBy (fun x->x.Loss)
-    let parent' = if bestChild.Loss <= parent.Loss then bestChild else parent
-    parent'
-        
-  ///'speciated' mu plus lambda - seems to perform better
-  let runGenMuSpeciated cspec parents mu lambda (evaluator:Evaluator<_>) (test_cases:TestCases<_>) =
-    let explrtryPop = genPop cspec 2 //exploratory genomes
-    explrtryPop |> PSeq.iter (fun i -> i.Loss<-evaluator test_cases i.Genome)
-    let bestExpIndv = explrtryPop |> List.minBy (fun i->i.Loss)
-    let children = parents |> PSeq.map (runParent cspec lambda evaluator test_cases) |> PSeq.toList
-    let orderedIndvs = children @ [bestExpIndv] |> List.sortBy (fun i -> i.Loss)
-    orderedIndvs |> List.truncate mu
-
-  ///traditional mu + lambda 
-  let runGenMu cspec parents mu lambda (evaluator:Evaluator<_>) (test_cases:TestCases<_>) =
-    let explrtryPop = genPop cspec 2 //exploratory genomes
-    let children = (parents |> PSeq.collect (fun p -> [for i in 1 .. lambda -> copyIndv p])) |> PSeq.toList
-    children |> PSeq.iter (fun p -> mutate cspec p.Genome) 
-    let children = children @ explrtryPop
-    children |> PSeq.iter (fun c -> c.Loss <- evaluator test_cases c.Genome)
-    let orderedIndvs = 
-        Seq.append 
-            (parents |> Seq.map (fun p -> p,1))               //parents with priority
-            (children |> Seq.map (fun c -> c,0))              //children with higher priority
-        |> Seq.sortBy (fun (i,priority) -> i.Loss,priority)   //select children before parents if the loss is the same
-        |> Seq.map fst
-    orderedIndvs |> Seq.truncate mu |> Seq.toList
-        
-  ///mu parents + lambda mutated individuals method
-  ///each generation, the best mu individuals are picked as parents
-
-  let runMuPlusLambda 
-    verbosity 
-    cspec
-    mu
-    lambda
-    (evaluator:Evaluator<_>)
-    (test_cases:TestCases<_>)
-    (terminator:Terminator) 
-    (evalMode:EvaluatorSpec<_>) 
-    ///if true, evolves each parent separately to maintain diversity
-    (speciated:bool)
-    ///callback to get new best individual when found
-    postNewBest 
-    startIndv =
-    let parents = 
-        startIndv 
-        |> Option.map(fun i -> genPop cspec (mu-1) @ [i])
-        |> Option.defaultValue (genPop cspec mu)
-
-    let rec loop i hist sample (parents:Indv<'a> list) =
-        if not(List.isEmpty hist) && terminator i hist then 
-            match verbosity with Verbose -> printfn "done in gen %d" i | _ -> ()
+    let private finiteLoss value =
+        if Double.IsNaN value || Double.IsInfinity value then
+            Double.MaxValue
         else
-            let parents' = 
-                if speciated then 
-                    runGenMuSpeciated cspec parents mu lambda evaluator test_cases
+            value
+
+    /// Builds a deterministic evaluator. Parallelism is intentionally handled
+    /// across individuals by run, never nested across test cases.
+    let createEvaluator (cspec: CompiledSpec<'a>) (loss: Loss<'a>) : Evaluator<'a> =
+        fun testCases genome ->
+            if isNull testCases || testCases.Length = 0 then
+                invalidArg (nameof testCases) "At least one test case is required."
+
+            let evaluate = evaluator cspec genome
+            let mutable sum = 0.0
+
+            for testCase in testCases do
+                if isNull testCase.Inputs || isNull testCase.Expected then
+                    invalidArg (nameof testCases) "Test cases cannot contain null vectors."
+
+                let prediction = evaluate testCase.Inputs
+                sum <- sum + finiteLoss (loss testCase.Expected prediction)
+
+            finiteLoss (sum / float testCases.Length)
+
+    let private complexity cspec genome =
+        activeGenes cspec genome |> Array.sumBy (fun active -> if active then 1 else 0)
+
+    let private evaluateGenomes config cspec evaluator testCases (genomes: Genome<'a>[]) =
+        let evaluated = Array.zeroCreate<Individual<'a>> genomes.Length
+
+        let evaluateOne index =
+            let genome = genomes.[index]
+
+            evaluated.[index] <-
+                { Genome = genome
+                  Loss = evaluator testCases genome
+                  Complexity = complexity cspec genome }
+
+        if config.MaxDegreeOfParallelism = 1 || genomes.Length <= 1 then
+            for index in 0 .. genomes.Length - 1 do
+                evaluateOne index
+        else
+            let options =
+                ParallelOptions(MaxDegreeOfParallelism = config.MaxDegreeOfParallelism)
+
+            Parallel.For(0, genomes.Length, options, Action<int>(evaluateOne)) |> ignore
+
+        evaluated
+
+    let private dominates left right =
+        (left.Loss <= right.Loss && left.Complexity <= right.Complexity)
+        && (left.Loss < right.Loss || left.Complexity < right.Complexity)
+
+    let private firstParetoFront (individuals: Individual<'a>[]) =
+        individuals
+        |> Array.filter (fun candidate -> individuals |> Array.exists (fun other -> dominates other candidate) |> not)
+
+    let private selectPopulation count selection (candidates: (Individual<'a> * int)[]) =
+        if candidates.Length < count then
+            invalidArg (nameof candidates) "There are too few candidates to select the next population."
+
+        match selection with
+        | LossOnly ->
+            candidates
+            |> Array.sortBy (fun (individual, priority) -> individual.Loss, priority, individual.Complexity)
+            |> Array.take count
+            |> Array.map fst
+        | ParetoLossAndComplexity ->
+            let rec select (remaining: (Individual<'a> * int)[]) (selected: (Individual<'a> * int)[]) =
+                if selected.Length >= count then
+                    selected
                 else
-                    runGenMu cspec parents mu lambda evaluator test_cases
-            if parents'.[0].Loss < parents.[0].Loss then
-                match verbosity with Verbose -> printfn "new best %.10f" parents'.[0].Loss | _ -> ()
-                postNewBest parents'.[0]
-            let hist' = ((parents' |> List.map (fun x->x.Loss)) @ hist) |> List.truncate 5
-            let sample =
-                match evalMode with
-                | Dropout(d,c) -> if i%c = 0 then 
-                                        if verbosity = Verbosity.Verbose then
-                                            printfn $"resampled test cases at gen {i}"
-                                        Probability.Seq.sample (1.0 - d) test_cases |> Seq.toArray 
-                                  else 
-                                    sample
-                | Default      -> sample
-            loop (i+1) hist' sample parents'
-    loop 1 [] test_cases parents
+                    let front = firstParetoFront (remaining |> Array.map fst)
 
+                    let isInFront individual =
+                        front
+                        |> Array.exists (fun frontIndividual -> Object.ReferenceEquals(frontIndividual, individual))
 
-  ///dynamic version where the environment (test_cases) can change
-  ///at any time invalidating existing losses
-  let inline run1PlusLambdaDynamic 
-    verbosity 
-    cspec
-    lambda
-    (evaluator:Evaluator<_>)
-    (testStream:IObservable<TestCases<_>>)
-    (terminator:Terminator) 
-    ///callback to get new best individual when found
-    postNewBest 
-    startIndv
-    =
-    let change = ref false;
-    let current = ref [||]
-    let _  = 
-        testStream.Subscribe(fun test_cases ->
-            current.Value <- test_cases
-            change.Value <- true
-            match verbosity with Verbose -> printfn "test cases changed"  | _ -> ()
-            )
+                    let taggedFront = remaining |> Array.filter (fun (item, _) -> isInFront item)
 
-    let rec loop i hist parent =
-      if not(List.isEmpty hist) && terminator i hist then 
-        match verbosity with Verbose -> printfn "done in gen %d" i | _ -> ()
-      else
-        let parent =
-            if change.Value then
-                let p = copyIndv parent
-                p.Loss <- evaluator current.Value parent.Genome //update parent loss if test cases changed
-                change.Value <- false
-                p
+                    let orderedFront =
+                        taggedFront
+                        |> Array.sortBy (fun (item, priority) -> item.Loss, item.Complexity, priority)
+
+                    let available = count - selected.Length
+                    let chosen = orderedFront |> Array.truncate available
+
+                    let remaining' = remaining |> Array.filter (fun (item, _) -> isInFront item |> not)
+
+                    select remaining' (Array.append selected chosen)
+
+            select candidates [||] |> Array.map fst
+
+    let private medianLoss (population: Individual<'a>[]) =
+        let ordered =
+            population |> Array.map (fun individual -> individual.Loss) |> Array.sort
+
+        let midpoint = ordered.Length / 2
+
+        if ordered.Length % 2 = 1 then
+            ordered.[midpoint]
+        else
+            (ordered.[midpoint - 1] + ordered.[midpoint]) / 2.0
+
+    let private selectParent (rng: RandomSource) (parents: Individual<'a>[]) = parents.[rng.NextInt parents.Length]
+
+    let private breed config cspec (rng: RandomSource) (parents: Individual<'a>[]) =
+        Array.init config.Lambda (fun _ ->
+            let left = selectParent rng parents
+
+            let right =
+                if parents.Length = 1 then
+                    left
+                else
+                    let mutable candidate = selectParent rng parents
+
+                    while obj.ReferenceEquals(candidate.Genome.Genes, left.Genome.Genes) do
+                        candidate <- selectParent rng parents
+
+                    candidate
+
+            let child = crossover rng config.Crossover cspec left.Genome right.Genome
+            mutate rng config.Mutation cspec child)
+
+    let private sampleDataset (rng: RandomSource) policy (allCases: TestCase<'a>[]) =
+        match policy with
+        | FullDataset -> allCases
+        | Dropout(fraction, _) ->
+            let sample = Sampling.sampleFraction rng fraction allCases
+
+            if sample.Length = 0 then
+                invalidArg (nameof policy) "Dropout must retain at least one test case."
+
+            sample
+
+    let private validateConfig (cspec: CompiledSpec<'a>) (config: RunConfig<'a>) (testCases: TestCase<'a>[]) =
+        if isNull testCases || testCases.Length = 0 then
+            invalidArg (nameof testCases) "At least one test case is required."
+
+        if config.Mu <= 0 then
+            invalidArg (nameof config.Mu) "Mu must be positive."
+
+        if config.Lambda <= 0 then
+            invalidArg (nameof config.Lambda) "Lambda must be positive."
+
+        if config.RandomImmigrants < 0 then
+            invalidArg (nameof config.RandomImmigrants) "RandomImmigrants cannot be negative."
+
+        if config.MaxDegreeOfParallelism <= 0 then
+            invalidArg (nameof config.MaxDegreeOfParallelism) "MaxDegreeOfParallelism must be positive."
+
+        if config.MaxGenerations <= 0 then
+            invalidArg (nameof config.MaxGenerations) "MaxGenerations must be positive."
+
+        match config.Replacement with
+        | MuCommaLambda when config.Lambda + config.RandomImmigrants < config.Mu ->
+            invalidArg (nameof config.Lambda) "Comma replacement requires lambda plus immigrants to be at least mu."
+        | _ -> ()
+
+        match config.Dataset with
+        | FullDataset -> ()
+        | Dropout(fraction, resampleEvery) ->
+            Sampling.requireProbability (nameof fraction) fraction
+
+            if fraction <= 0.0 then
+                invalidArg (nameof fraction) "Dropout fraction must be greater than zero."
+
+            if resampleEvery <= 0 then
+                invalidArg (nameof resampleEvery) "resampleEvery must be positive."
+
+        match config.InitialGenome with
+        | Some genome -> validateGenome cspec genome
+        | None -> ()
+
+        match config.ResumeFrom with
+        | Some checkpoint ->
+            if checkpoint.Generation < 0 then
+                invalidArg (nameof config.ResumeFrom) "Checkpoint generation cannot be negative."
+
+            if isNull checkpoint.Population || checkpoint.Population.Length <> config.Mu then
+                invalidArg (nameof config.ResumeFrom) "Checkpoint population must contain exactly mu individuals."
+
+            checkpoint.Population
+            |> Array.iter (fun individual -> validateGenome cspec individual.Genome)
+
+            match config.Dataset with
+            | Dropout _ ->
+                invalidArg
+                    (nameof config.ResumeFrom)
+                    "Resuming dropout runs requires a saved sample and is not supported."
+            | FullDataset -> ()
+        | None -> ()
+
+    let private bestIndividual population =
+        population
+        |> Array.minBy (fun individual -> individual.Loss, individual.Complexity)
+
+    /// Runs a deterministic (mu + lambda) or (mu, lambda) CGP search.
+    /// Lambda is always the total number of offspring, never offspring per parent.
+    let run
+        (cspec: CompiledSpec<'a>)
+        (config: RunConfig<'a>)
+        (evaluator: Evaluator<'a>)
+        (testCases: TestCase<'a>[])
+        (cancellationToken: CancellationToken)
+        (progress: IProgress<GenerationStats> option)
+        =
+
+        validateConfig cspec config testCases
+        let master = RandomSource config.Seed
+        let initialDataset = sampleDataset master config.Dataset testCases
+
+        let initialParents, initialEvaluations, firstGeneration =
+            match config.ResumeFrom with
+            | Some checkpoint ->
+                master.Restore checkpoint.RandomState
+                checkpoint.Population, 0, checkpoint.Generation + 1
+            | None ->
+                let initialGenomes =
+                    Array.init config.Mu (fun index ->
+                        match index, config.InitialGenome with
+                        | 0, Some genome -> copyGenome genome
+                        | _ -> randomGenome cspec master)
+
+                let parents = evaluateGenomes config cspec evaluator initialDataset initialGenomes
+                parents, parents.Length, 1
+
+        let rec loop generation evaluations dataset parents =
+            if cancellationToken.IsCancellationRequested then
+                { Status = Cancelled
+                  Generations = generation - 1
+                  Evaluations = evaluations
+                  RandomState = master.State
+                  Best = bestIndividual parents
+                  Population = parents }
+            elif generation > config.MaxGenerations then
+                { Status = Completed
+                  Generations = generation - 1
+                  Evaluations = evaluations
+                  RandomState = master.State
+                  Best = bestIndividual parents
+                  Population = parents }
             else
-                parent
-        let parent' = runGenMu cspec [parent] 1 lambda evaluator current.Value |> List.head                
-        if parent'.Loss < parent.Loss then
-          match verbosity with Verbose -> printfn "new best %.10f" parent'.Loss | _ -> ()
-          postNewBest parent'
-        loop (i+1) ((parent'.Loss::hist) |> List.truncate 5) parent'
+                let resample =
+                    match config.Dataset with
+                    | Dropout(_, every) -> generation % every = 0
+                    | FullDataset -> false
 
-    let initIndv = startIndv |> Option.defaultValue {Genome=randomGenome cspec; Loss=System.Double.MaxValue}
-    loop 1 [] initIndv
+                let dataset', parents', reevaluations =
+                    if resample then
+                        let freshDataset = sampleDataset master config.Dataset testCases
+
+                        let reevaluated =
+                            evaluateGenomes
+                                config
+                                cspec
+                                evaluator
+                                freshDataset
+                                (parents |> Array.map (fun parent -> parent.Genome))
+
+                        freshDataset, reevaluated, parents.Length
+                    else
+                        dataset, parents, 0
+
+                let childSeeds = Array.init config.Lambda (fun _ -> master.NextInt Int32.MaxValue)
+
+                let children =
+                    childSeeds
+                    |> Array.collect (fun seed ->
+                        let local = RandomSource seed
+                        breed { config with Lambda = 1 } cspec local parents')
+
+                let immigrantGenomes =
+                    Array.init config.RandomImmigrants (fun _ -> randomGenome cspec master)
+
+                let offspring = Array.append children immigrantGenomes
+                let evaluatedOffspring = evaluateGenomes config cspec evaluator dataset' offspring
+
+                let candidates =
+                    match config.Replacement with
+                    | MuPlusLambda ->
+                        Array.append
+                            (parents' |> Array.map (fun parent -> parent, 1))
+                            (evaluatedOffspring |> Array.map (fun child -> child, 0))
+                    | MuCommaLambda -> evaluatedOffspring |> Array.map (fun child -> child, 0)
+
+                let nextParents = selectPopulation config.Mu config.Selection candidates
+                let evaluations' = evaluations + reevaluations + evaluatedOffspring.Length
+                let best = bestIndividual nextParents
+
+                let stats =
+                    { Generation = generation
+                      Evaluations = evaluations'
+                      DatasetSize = dataset'.Length
+                      BestLoss = best.Loss
+                      BestComplexity = best.Complexity
+                      MedianLoss = medianLoss nextParents }
+
+                progress |> Option.iter (fun reporter -> reporter.Report stats)
+
+                match config.TerminateWhen with
+                | Some stop when stop stats ->
+                    { Status = Terminated
+                      Generations = generation
+                      Evaluations = evaluations'
+                      RandomState = master.State
+                      Best = best
+                      Population = nextParents }
+                | _ -> loop (generation + 1) evaluations' dataset' nextParents
+
+        loop firstGeneration initialEvaluations initialDataset initialParents
