@@ -7,6 +7,8 @@ open FsCgp
 open FsCgp.CgpBase
 open FsCgp.CgpRun
 open FsCgp.CgpSer
+open FsCgp.Guided
+open FsCgp.Guided.Codex
 open Xunit
 
 module private Fixtures =
@@ -86,7 +88,7 @@ module CgpTests =
         let cspec = Fixtures.compile None
         let genome = randomGenome cspec (RandomSource 103)
         let activeGenes, activeConstants = genomeMaskAndConstants cspec genome
-        let child = mutate (RandomSource 104) SingleActive cspec genome
+        let child = mutate (RandomSource 104) MutationPolicy.SingleActive cspec genome
         let parentGenes, childGenes = genomeGenes genome, genomeGenes child
         let parentConstants, childConstants = genomeConstants genome, genomeConstants child
 
@@ -199,7 +201,7 @@ module CgpTests =
                 Mu = 6
                 Lambda = 8
                 MaxGenerations = 10
-                Mutation = SingleActive
+                Mutation = MutationPolicy.SingleActive
                 Crossover = NodeOnePoint 0.5 }
 
         let sequential =
@@ -267,7 +269,7 @@ module CgpTests =
             { defaultRunConfig<float> 115 with
                 Mu = 4
                 Lambda = 6
-                Mutation = SingleActive
+                Mutation = MutationPolicy.SingleActive
                 Crossover = NodeOnePoint 0.5
                 MaxDegreeOfParallelism = 1
                 MaxGenerations = 5 }
@@ -300,6 +302,231 @@ module CgpTests =
         Assert.Equal(uninterrupted.Best.Loss, resumed.Best.Loss)
         Assert.Equal<int[]>(genomeGenes uninterrupted.Best.Genome, genomeGenes resumed.Best.Genome)
         Assert.Equal<float[]>(genomeConstants uninterrupted.Best.Genome, genomeConstants resumed.Best.Genome)
+
+    [<Fact>]
+    let ``safe genome construction validates and takes defensive copies`` () =
+        let cspec = Fixtures.compile None
+        let donor = randomGenome cspec (RandomSource 116)
+        let genes = genomeGenes donor
+        let constants = genomeConstants donor
+
+        match tryCreateGenome cspec genes constants with
+        | Error message -> failwith message
+        | Ok rebuilt ->
+            let expectedFirstGene = genomeGenes rebuilt |> Array.head
+            genes.[0] <- (genes.[0] + 1) % cspec.FtbleWithConst.Length
+            Assert.Equal(expectedFirstGene, genomeGenes rebuilt |> Array.head)
+
+        let invalid = genomeGenes donor
+        invalid.[0] <- -1
+
+        match tryCreateGenome cspec invalid (genomeConstants donor) with
+        | Ok _ -> failwith "An invalid structural gene must be rejected."
+        | Error _ -> ()
+
+    [<Fact>]
+    let ``asynchronous offspring provider receives one deterministic lambda batch per generation`` () =
+        let cspec = Fixtures.compile None
+
+        let config: RunConfig<float> =
+            { defaultRunConfig<float> 117 with
+                Mu = 2
+                Lambda = 3
+                MaxGenerations = 2
+                MaxDegreeOfParallelism = 1 }
+
+        let provider: OffspringProvider<float> =
+            fun (specification, context, _) ->
+                context.ChildSeeds
+                |> Array.map (fun seed -> randomGenome specification (RandomSource seed))
+                |> Ok
+                |> async.Return
+
+        let result =
+            runWithOffspringProviderAsync
+                cspec
+                config
+                provider
+                (Fixtures.evaluator cspec)
+                (Fixtures.cases ())
+                CancellationToken.None
+                None
+            |> Async.RunSynchronously
+
+        match result with
+        | Error message -> failwith message
+        | Ok run -> Assert.Equal(8, run.Evaluations)
+
+    [<Fact>]
+    let ``asynchronous offspring provider rejects a short batch`` () =
+        let cspec = Fixtures.compile None
+
+        let config: RunConfig<float> =
+            { defaultRunConfig<float> 118 with
+                Mu = 2
+                Lambda = 3
+                MaxGenerations = 1
+                MaxDegreeOfParallelism = 1 }
+
+        let provider: OffspringProvider<float> =
+            fun (specification, _, _) -> [| randomGenome specification (RandomSource 1) |] |> Ok |> async.Return
+
+        let result =
+            runWithOffspringProviderAsync
+                cspec
+                config
+                provider
+                (Fixtures.evaluator cspec)
+                (Fixtures.cases ())
+                CancellationToken.None
+                None
+            |> Async.RunSynchronously
+
+        match result with
+        | Ok _ -> failwith "A short offspring batch must be rejected."
+        | Error message -> Assert.Contains("expected 3", message)
+
+    [<Fact>]
+    let ``semantic compiler creates a validated named program`` () =
+        let cspec = Fixtures.compile None
+        let donor = randomGenome cspec (RandomSource 119)
+
+        let constants =
+            { Encode = string
+              TryDecode =
+                fun value ->
+                    match Double.TryParse value with
+                    | true, parsed -> Ok parsed
+                    | false, _ -> Error "not a float" }
+
+        let program =
+            { Id = "add-one"
+              ParentIds = []
+              Rationale = "exercise a literal and named input"
+              Nodes =
+                [ { Id = "sum"
+                    Function = "add"
+                    Arguments = [ Input "x"; Literal "1" ] } ]
+              Outputs = [ Node "sum" ] }
+
+        match
+            SemanticCompiler.compile
+                cspec
+                [| { Key = "x"
+                     Description = "test input" } |]
+                (Some constants)
+                donor
+                program
+        with
+        | Error errors -> failwithf "Semantic program should compile: %A" errors
+        | Ok genome ->
+            validateGenome cspec genome
+            Assert.Equal(3.0, evalGenome cspec genome [| 2.0 |] |> Array.head)
+
+    [<Fact>]
+    let ``guided run accepts a structured proposal and records an audit event`` () =
+        let cspec = Fixtures.compile None
+
+        let provider: GuidanceProvider =
+            fun (request, _) ->
+                let proposal =
+                    { Id = $"proposal-{request.Generation}"
+                      ParentIds = []
+                      Rationale = "simple reusable candidate"
+                      Nodes =
+                        [ { Id = "sum"
+                            Function = "add"
+                            Arguments = [ Input "x"; Literal "1" ] } ]
+                      Outputs = [ Node "sum" ] }
+
+                async.Return(
+                    Ok
+                        { Model = "test-provider"
+                          ResponseId = None
+                          PromptFingerprint = None
+                          Proposals = [ proposal ] }
+                )
+
+        let evolution: RunConfig<float> =
+            { defaultRunConfig<float> 120 with
+                Mu = 2
+                Lambda = 4
+                MaxGenerations = 2
+                MaxDegreeOfParallelism = 1 }
+
+        let describe _ =
+            { Metrics = Map.ofList [ "validationUtility", 0.0 ]
+              Tags = Map.empty
+              BehaviorSignature = None }
+
+        let configuration =
+            GuidedConfiguration.create
+                evolution
+                [| { Key = "x"
+                     Description = "test input" } |]
+                "Minimize squared error."
+                describe
+                provider
+            |> GuidedConfiguration.withConstants
+                { Encode = string
+                  TryDecode =
+                    fun value ->
+                        match Double.TryParse value with
+                        | true, parsed -> Ok parsed
+                        | false, _ -> Error "not a float" }
+            |> fun value ->
+                { value with
+                    Schedule =
+                        { value.Schedule with
+                            ConventionalWarmupGenerations = 0
+                            GuidanceIntervalGenerations = 1
+                            MinimumGuidedOffspring = 1
+                            MaximumGuidedOffspring = 1
+                            FastProposalLimit = 1
+                            DeepReviewEveryGuidanceEpochs = 99 } }
+
+        let result =
+            GuidedRun.runAsync
+                cspec
+                configuration
+                (Fixtures.evaluator cspec)
+                (Fixtures.cases ())
+                CancellationToken.None
+                None
+            |> Async.RunSynchronously
+
+        match result with
+        | Error message -> failwith message
+        | Ok run ->
+            Assert.Equal(10, run.Run.Evaluations)
+            Assert.Contains(run.GuidanceEvents, fun event -> event.Outcome = "compiled")
+
+    [<Fact>]
+    let ``Codex adapter parses the constrained semantic JSON payload`` () =
+        let payload =
+            """{
+  "responseId": "fixture",
+  "proposals": [
+    {
+      "id": "p1",
+      "parentIds": [],
+      "rationale": "add one",
+      "nodes": [
+        { "id": "sum", "function": "add", "arguments": [
+          { "kind": "input", "value": "x" },
+          { "kind": "literal", "value": "1" }
+        ] }
+      ],
+      "outputs": [ { "kind": "node", "value": "sum" } ]
+    }
+  ]
+}"""
+
+        match CodexGuidance.tryParsePayload "fixture-model" "prompt" payload with
+        | Error message -> failwith message
+        | Ok response ->
+            Assert.Equal("fixture", response.ResponseId |> Option.defaultValue "")
+            Assert.Single(response.Proposals) |> ignore
 
 module Program =
     [<EntryPoint>]

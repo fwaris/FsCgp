@@ -230,6 +230,25 @@ module CgpBase =
         { Genes = Array.copy genome.Genes
           Constants = Array.copy genome.Constants }
 
+    /// Creates a validated genome from defensive copies of supplied loci.
+    /// This is intended for structured program synthesis and checkpoint adapters;
+    /// normal searches should continue to use randomGenome, mutate, and crossover.
+    let tryCreateGenome (cspec: CompiledSpec<'a>) (genes: int[]) (constants: 'a[]) : Result<Genome<'a>, string> =
+        try
+            if isNull genes then
+                Error "Genome genes cannot be null."
+            elif isNull constants then
+                Error "Genome constants cannot be null."
+            else
+                let genome =
+                    { Genes = Array.copy genes
+                      Constants = Array.copy constants }
+
+                validateGenome cspec genome
+                Ok genome
+        with :? ArgumentException as error ->
+            Error error.Message
+
     /// Returns a defensive copy of the structural genes for inspection.
     let genomeGenes (genome: Genome<'a>) = Array.copy genome.Genes
 
