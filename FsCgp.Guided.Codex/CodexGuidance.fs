@@ -203,7 +203,7 @@ module CodexGuidance =
         """{
   "type": "object",
   "additionalProperties": false,
-  "required": ["proposals"],
+  "required": ["responseId", "proposals"],
   "properties": {
     "responseId": { "type": ["string", "null"] },
     "proposals": {
