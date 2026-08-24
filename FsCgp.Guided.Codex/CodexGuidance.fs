@@ -401,7 +401,10 @@ Return at most {request.RequestedCount} proposals. Nodes must be in dependency o
                         let! stderr = stderrTask |> Async.AwaitTask
 
                         if cliProcess.ExitCode <> 0 then
-                            return Error $"Codex CLI exited with {cliProcess.ExitCode}: {stderr}"
+                            return
+                                Error(
+                                    $"Codex CLI exited with {cliProcess.ExitCode}. stdout: {stdout} stderr: {stderr}"
+                                )
                         else
                             return Ok stdout
             with
