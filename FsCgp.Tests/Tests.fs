@@ -500,6 +500,8 @@ module CgpTests =
         | Ok run ->
             Assert.Equal(10, run.Run.Evaluations)
             Assert.Contains(run.GuidanceEvents, fun event -> event.Outcome = "compiled")
+            Assert.NotEmpty(run.ProposalEvaluations)
+            Assert.All(run.ProposalEvaluations, fun evaluation -> Assert.True(evaluation.OffspringRank >= 1))
 
     [<Fact>]
     let ``Codex adapter parses the constrained semantic JSON payload`` () =

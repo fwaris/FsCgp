@@ -89,6 +89,15 @@ type OffspringContext<'a> =
 type OffspringProvider<'a> =
     CompiledSpec<'a> * OffspringContext<'a> * CancellationToken -> Async<Result<Genome<'a>[], string>>
 
+/// A complete evaluated generation emitted by the observed offspring-provider
+/// runner.  This provides evaluation provenance without changing how survivor
+/// selection or deterministic random streams work.
+type GenerationEvaluation<'a> =
+    { Generation: int
+      Parents: Individual<'a>[]
+      Offspring: Individual<'a>[]
+      Survivors: Individual<'a>[] }
+
 module CgpRun =
     let defaultRunConfig<'a> (seed: int) : RunConfig<'a> =
         { Mu = 1
@@ -425,13 +434,14 @@ module CgpRun =
     ///
     /// RandomImmigrants must be zero because the provider owns the complete
     /// lambda batch.  The established synchronous run API remains unchanged.
-    let runWithOffspringProviderAsync
+    let private runWithOffspringProviderCoreAsync
         (cspec: CompiledSpec<'a>)
         (config: RunConfig<'a>)
         (offspringProvider: OffspringProvider<'a>)
         (evaluator: Evaluator<'a>)
         (testCases: TestCase<'a>[])
         (cancellationToken: CancellationToken)
+        (generationObserver: IProgress<GenerationEvaluation<'a>> option)
         (progress: IProgress<GenerationStats> option)
         : Async<Result<RunResult<'a>, string>> =
 
@@ -538,6 +548,14 @@ module CgpRun =
                                 let evaluations' = evaluations + reevaluations + evaluatedOffspring.Length
                                 let best = bestIndividual nextParents
 
+                                generationObserver
+                                |> Option.iter (fun observer ->
+                                    observer.Report
+                                        { Generation = generation
+                                          Parents = parents'
+                                          Offspring = evaluatedOffspring
+                                          Survivors = nextParents })
+
                                 let stats =
                                     { Generation = generation
                                       Evaluations = evaluations'
@@ -558,3 +576,46 @@ module CgpRun =
 
             return! loop firstGeneration initialEvaluations initialDataset initialParents
         }
+
+    /// Runs an externally supplied offspring batch while retaining the established
+    /// public API for callers that do not need generation-level provenance.
+    let runWithOffspringProviderAsync
+        (cspec: CompiledSpec<'a>)
+        (config: RunConfig<'a>)
+        (offspringProvider: OffspringProvider<'a>)
+        (evaluator: Evaluator<'a>)
+        (testCases: TestCase<'a>[])
+        (cancellationToken: CancellationToken)
+        (progress: IProgress<GenerationStats> option)
+        : Async<Result<RunResult<'a>, string>> =
+        runWithOffspringProviderCoreAsync
+            cspec
+            config
+            offspringProvider
+            evaluator
+            testCases
+            cancellationToken
+            None
+            progress
+
+    /// Runs an externally supplied offspring batch and reports each evaluated
+    /// generation after survivor selection.  The observer is diagnostic only.
+    let runWithOffspringProviderObservedAsync
+        (cspec: CompiledSpec<'a>)
+        (config: RunConfig<'a>)
+        (offspringProvider: OffspringProvider<'a>)
+        (evaluator: Evaluator<'a>)
+        (testCases: TestCase<'a>[])
+        (cancellationToken: CancellationToken)
+        (generationObserver: IProgress<GenerationEvaluation<'a>>)
+        (progress: IProgress<GenerationStats> option)
+        : Async<Result<RunResult<'a>, string>> =
+        runWithOffspringProviderCoreAsync
+            cspec
+            config
+            offspringProvider
+            evaluator
+            testCases
+            cancellationToken
+            (Some generationObserver)
+            progress

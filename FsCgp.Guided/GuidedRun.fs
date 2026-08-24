@@ -95,9 +95,30 @@ type GuidanceEvent =
       Outcome: string
       Detail: string }
 
+/// Direct, post-evaluation evidence for a compiled semantic proposal.  This
+/// does not attempt to infer descendant lineage after ordinary mutation.
+type ProposalEvaluation =
+    { Generation: int
+      Tier: GuidanceTier
+      ProposalId: string
+      Model: string
+      Fitness: float
+      IncumbentFitness: float
+      OffspringRank: int
+      SurvivedSelection: bool
+      BeatIncumbent: bool }
+
 type GuidedRunResult<'a> =
     { Run: RunResult<'a>
-      GuidanceEvents: GuidanceEvent array }
+      GuidanceEvents: GuidanceEvent array
+      ProposalEvaluations: ProposalEvaluation array }
+
+type private ProposalOrigin =
+    { Generation: int
+      Tier: GuidanceTier
+      ProposalId: string
+      Model: string
+      Fingerprint: string }
 
 module OperatorPortfolio =
     let standard =
@@ -332,6 +353,8 @@ module GuidedRun =
         async {
             validateConfiguration cspec configuration
             let events = ResizeArray<GuidanceEvent>()
+            let proposalOrigins = Collections.Generic.Dictionary<int, ProposalOrigin list>()
+            let proposalEvaluations = ResizeArray<ProposalEvaluation>()
             let primitiveSummaries = primitiveCatalog cspec
 
             let record generation tier proposalId model outcome detail =
@@ -530,12 +553,24 @@ module GuidedRun =
                                                             "compiled"
                                                             fingerprint
 
-                                                        Set.add fingerprint fingerprints, results @ [ genome ])
+                                                        let origin =
+                                                            { Generation = context.Generation
+                                                              Tier = responseTier
+                                                              ProposalId = proposal.Id
+                                                              Model = response.Model
+                                                              Fingerprint = fingerprint }
+
+                                                        Set.add fingerprint fingerprints, results @ [ origin, genome ])
                                             (existing, [])
 
                                     compiled
 
-                            let guidedFallbackCount = requested - direct.Length
+                            let directGenomes = direct |> List.map snd
+
+                            if not direct.IsEmpty then
+                                proposalOrigins.[context.Generation] <- direct |> List.map fst
+
+                            let guidedFallbackCount = requested - directGenomes.Length
 
                             let guidedFallbacks =
                                 [ for index in 0 .. guidedFallbackCount - 1 do
@@ -551,22 +586,70 @@ module GuidedRun =
                                               context.ChildSeeds.[index]
                                               context.Parents ]
 
-                            return Ok(Array.ofList (direct @ guidedFallbacks @ conventional))
+                            return Ok(Array.ofList (directGenomes @ guidedFallbacks @ conventional))
                     }
 
+            let generationObserver =
+                { new IProgress<GenerationEvaluation<'a>> with
+                    member _.Report(snapshot) =
+                        match proposalOrigins.TryGetValue snapshot.Generation with
+                        | false, _ -> ()
+                        | true, origins ->
+                            let incumbentFitness =
+                                snapshot.Parents
+                                |> Array.minBy _.Loss
+                                |> fun individual -> -individual.Loss
+
+                            let rankedOffspring = snapshot.Offspring |> Array.sortBy _.Loss
+
+                            let survivorFingerprints =
+                                snapshot.Survivors
+                                |> Array.map (fun individual ->
+                                    genomeFingerprint configuration.Constants individual.Genome)
+                                |> Set.ofArray
+
+                            for origin in origins do
+                                match
+                                    snapshot.Offspring
+                                    |> Array.tryFind (fun individual ->
+                                        genomeFingerprint configuration.Constants individual.Genome = origin.Fingerprint)
+                                with
+                                | None -> ()
+                                | Some individual ->
+                                    let rank =
+                                        rankedOffspring
+                                        |> Array.findIndex (fun candidate ->
+                                            genomeFingerprint configuration.Constants candidate.Genome = origin.Fingerprint)
+                                        |> (+) 1
+
+                                    let fitness = -individual.Loss
+
+                                    proposalEvaluations.Add
+                                        { Generation = origin.Generation
+                                          Tier = origin.Tier
+                                          ProposalId = origin.ProposalId
+                                          Model = origin.Model
+                                          Fitness = fitness
+                                          IncumbentFitness = incumbentFitness
+                                          OffspringRank = rank
+                                          SurvivedSelection = Set.contains origin.Fingerprint survivorFingerprints
+                                          BeatIncumbent = fitness > incumbentFitness } }
+
             let! result =
-                runWithOffspringProviderAsync
+                runWithOffspringProviderObservedAsync
                     cspec
                     configuration.Evolution
                     provider
                     evaluator
                     testCases
                     cancellationToken
+                    generationObserver
                     progress
 
             return
                 result
                 |> Result.map (fun run ->
                     { Run = run
-                      GuidanceEvents = events.ToArray() })
+                      GuidanceEvents = events.ToArray()
+                      ProposalEvaluations = proposalEvaluations.ToArray() })
         }
