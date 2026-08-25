@@ -101,6 +101,62 @@ printfn "%s" (printGenome compiled result.Best.Genome)
 
 The seed controls every random choice. Runs give the same result with sequential or parallel evaluation, provided the primitive functions and loss function are themselves deterministic. `MaxDegreeOfParallelism` controls parallel evaluation across genomes; test cases are evaluated sequentially inside each genome evaluation to avoid nested parallelism.
 
+## Optional LLM-guided evolution
+
+`FsCgp.Guided` is an opt-in companion for mixing LLM-proposed semantic graphs
+with ordinary CGP offspring. It leaves `CgpRun.run` unchanged: conventional
+selection, mutation, crossover, fitness evaluation, and the core genome format
+remain the source of truth.
+
+A guidance provider receives only named inputs, permitted primitive names,
+printed leader programs, fitness/complexity summaries, and application-supplied
+aggregate diagnostics. It returns a small semantic graph, never executable
+code. The companion validates primitive names and arities, input names,
+topological order, levels-back capacity, constant capacity, output count, and
+the resulting core `Genome` before the normal evaluator scores it. Invalid,
+timed-out, unavailable, or rejected proposals simply fall back to conventional
+offspring generation.
+
+```fsharp
+open System.Threading
+open FsCgp.Guided
+open FsCgp.Guided.Codex
+
+let provider =
+    CodexGuidanceConfig.standard codexCliPath workingDirectory cacheDirectory
+    |> CodexGuidance.create
+
+let guidedConfiguration =
+    GuidedConfiguration.create
+        configuration
+        namedInputs
+        "Improve the supplied objective using only these causal inputs and primitives."
+        describeCandidate
+        provider
+
+let guidedResult =
+    GuidedRun.runAsync
+        compiled
+        guidedConfiguration
+        fitness
+        cases
+        CancellationToken.None
+        None
+    |> Async.RunSynchronously
+```
+
+The optional `FsCgp.Guided.Codex` adapter runs a caller-supplied, verified Codex
+CLI in a read-only sandbox with a strict JSON schema, timeout, and
+request-fingerprint cache. `GuidedRunResult` retains the ordinary FsCgp result
+and adds an audit trail of requests, model identifiers, compiler outcomes,
+fallbacks, and proposal evaluations, including whether a proposal survived
+selection or beat its incumbent. Guidance is therefore measurable rather than a
+hidden change to the evolutionary process.
+
+See [FsCgp.Guided/README.md](FsCgp.Guided/README.md) for the provider contract,
+scheduling controls, a deterministic disabled-guidance control, and the Codex
+adapter configuration.
+
 ## Mutation and crossover
 
 Select mutation and crossover explicitly in `RunConfig`.
