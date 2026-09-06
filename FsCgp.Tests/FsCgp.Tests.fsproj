@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="CacheTests.fs" />
     <Compile Include="Tests.fs" />
   </ItemGroup>
 
