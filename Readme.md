@@ -4,6 +4,10 @@ FsCgp is a reproducible Cartesian Genetic Programming library for F# on .NET 10.
 
 ## Build and run
 
+For opt-in constant-only optimization between evolutionary steps, see
+[FsCgp.Numerics: integration guide](FsCgp.Numerics/README.md). It builds from
+source with the core project and public Math.NET packages; no private feed is needed.
+
 ```powershell
 dotnet build FsCgp.slnx --configuration Release
 dotnet test FsCgp.Tests/FsCgp.Tests.fsproj --configuration Release

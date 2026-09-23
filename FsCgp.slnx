@@ -3,6 +3,9 @@
     <File Path="Readme.md" />
   </Folder>
   <Project Path="FsCgp/FsCgp.fsproj" />
+  <Project Path="FsCgp.Numerics/FsCgp.Numerics.fsproj" />
+  <Project Path="FsCgp.Numerics.Tests/FsCgp.Numerics.Tests.fsproj" />
+  <Project Path="FsCgp.Numerics.Example/FsCgp.Numerics.Example.fsproj" />
   <Project Path="FsCgp.Guided/FsCgp.Guided.fsproj" />
   <Project Path="FsCgp.Guided.Codex/FsCgp.Guided.Codex.fsproj" />
   <Project Path="FsCgp.Tests/FsCgp.Tests.fsproj" />
