@@ -1,0 +1,12 @@
+[package]
+name = "fscgp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Cartesian genetic programming with FsCgp v4 compatible search and checkpoints"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-value = "0.7"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
